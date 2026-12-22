@@ -1,0 +1,36 @@
+spring:
+  application.name: fraud-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/tsm?reWriteBatchedInserts=true}
+    username: ${DB_USER:fraud_app}
+    password: ${DB_PASSWORD:fraud_app}
+  flyway:
+    schemas: fraud
+    default-schema: fraud
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    streams:
+      application-id: fraud-detector
+      replication-factor: 1
+      state-dir: ${STATE_DIR:${java.io.tmpdir}/kafka-streams}
+      properties:
+        # Notice a crashed instance after 10 s instead of the default 45 s.
+        consumer.session.timeout.ms: 10000
+        # State, output and input offsets are committed in one Kafka transaction.
+        processing.guarantee: exactly_once_v2
+        num.stream.threads: 2
+    consumer:
+      group-id: fraud-writer
+      auto-offset-reset: earliest
+      isolation-level: read_committed
+      max-poll-records: 1000
+      properties:
+        session.timeout.ms: 10000
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      type: batch
+      concurrency: 3
+server.port: 8082
+management:
+  endpoints.web.exposure.include: health,metrics

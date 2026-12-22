@@ -1,0 +1,96 @@
+name: transaction-stream-monitor
+
+services:
+  kafka:
+    image: apache/kafka:4.2.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # One broker, so nothing can be replicated.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xmx512m
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: tsm
+      POSTGRES_PASSWORD: postgres
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d tsm"]
+      interval: 3s
+      retries: 20
+
+  transaction-service:
+    build: transaction-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/tsm
+      KAFKA_BOOTSTRAP: kafka:9092
+      SIMULATION_TPS: ${SIMULATION_TPS:-5}
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on: &infra
+      kafka: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+    mem_limit: 512m
+
+  fraud-service:
+    build: fraud-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/tsm?reWriteBatchedInserts=true
+      KAFKA_BOOTSTRAP: kafka:9092
+      STATE_DIR: /home/app/kafka-streams
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on: *infra
+    restart: unless-stopped
+    mem_limit: 768m
+
+  dashboard:
+    build: dashboard
+    ports: ["127.0.0.1:3000:80"]
+    depends_on: [fraud-service]
+    restart: unless-stopped
+
+  # Optional because it needs about 2 GB of memory: docker compose --profile batch up -d
+  airflow:
+    profiles: [batch]
+    image: apache/airflow:3.4.1
+    command: standalone
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__PARALLELISM: "4"
+      # No login; acceptable only because the port is not reachable from outside this machine.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      AIRFLOW__API__WORKERS: "1"
+      AIRFLOW_CONN_TSM: postgresql://reporting_app:reporting_app@postgres:5432/tsm
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./airflow/tests:/opt/airflow/tests:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+
+volumes:
+  kafka-data:
+  postgres-data:
